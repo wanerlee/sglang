@@ -476,7 +476,8 @@ class DeepseekV2WeightLoaderMixin:
                     loaded_params.add(fused_expert_param)
                     continue
 
-                if "rotary_emb.inv_freq" in name:
+                # NextN reads ModelSlim's global rotation from rot.safetensors.
+                if name == "rot.weight" or "rotary_emb.inv_freq" in name:
                     continue
 
                 if ".indexer." in name and (

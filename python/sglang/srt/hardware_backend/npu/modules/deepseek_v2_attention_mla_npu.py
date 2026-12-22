@@ -434,6 +434,7 @@ def forward_dsa_prepare_npu(
             _dcp_gather_prefetcher_get().prime(m, metadata, metadata.extend_gather_plan)
     mla_preprocess_used = (
         is_mla_preprocess_enabled()
+        and get_token_to_kv_pool().dtype != torch.uint8
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
     if mla_preprocess_used:

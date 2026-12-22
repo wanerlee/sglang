@@ -2322,6 +2322,22 @@ class AscendAttnBackend(AttentionBackend):
         block_table,
         tile_size=None,
     ):
+        if packed_kv.dtype == torch.uint8:
+            from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import (
+                sparse_attention,
+            )
+
+            return sparse_attention(
+                q_nope,
+                q_pe,
+                packed_kv,
+                topk_indices,
+                block_table,
+                actual_seq_qlen,
+                actual_seq_lengths_kv,
+                layer.scaling,
+            )
+
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
         ):

@@ -963,12 +963,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 raise ValueError(kv_capability.unsupported_reason)
             assert kv_capability.kv_cache_dtype == dtype
         self.kv_capability = kv_capability
-        # C8 (8-bit cache): the DSA main KV is the packed one-byte quantized
-        # record (latent | bf16 rope | scales), FP8 on arch35 and INT8 on A2.
+        # C4 and C8 share the paged, single-buffer storage and scatter path.
         self.dsa_kv_cache_store_c8 = (
             kv_capability is not None and kv_capability.main_kv_packed
         )
-        if self.dsa_kv_cache_store_c8:
+        if self.dsa_kv_cache_store_c8 and dtype == torch.uint8:
+            self.store_dtype = torch.uint8
+        elif self.dsa_kv_cache_store_c8:
             assert dtype.itemsize == 1
             assert index_head_dim == 128
             assert kv_lora_rank % self.quant_block_size == 0
@@ -1508,6 +1509,10 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         )
 
     def _pack_dsa_quant_kv_cache(self, cache_k, cache_v):
+        if self.dtype == torch.uint8:
+            from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import pack
+
+            return pack(cache_k, cache_v)
         return pack_dsa_quant_kv_cache(
             cache_k,
             cache_v,

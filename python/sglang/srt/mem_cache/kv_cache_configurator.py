@@ -2783,6 +2783,8 @@ class KVCacheConfigurator:
                     "LIM/Copy-SFA; disable sparse KV offload or use "
                     "--kv-cache-dtype bf16."
                 )
+        if self.kv_cache_dtype == torch.uint8 and dcp_size > 1:
+            raise ValueError("--kv-cache-dtype mxfp4 requires --dcp-size 1")
         if (
             main_kv_packed
             and self.kv_cache_dtype == torch.int8
@@ -4717,6 +4719,11 @@ def calculate_mla_kv_cache_dim(
     # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim
     if not is_dsa_model:
         return kv_cache_dim
+
+    if _is_npu and kv_cache_dtype == torch.uint8:
+        from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import row_bytes
+
+        return row_bytes(kv_lora_rank, qk_rope_head_dim)
 
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the

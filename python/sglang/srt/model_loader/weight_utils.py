@@ -1012,6 +1012,12 @@ def filter_duplicate_safetensors_files(
     # model.safetensors.index.json is a mapping from keys in the
     # torch state_dict to safetensors file holding that weight.
     index_file_name = os.path.join(hf_folder, index_file)
+    if index_file == "model.safetensors.index.json" and not os.path.isfile(
+        index_file_name
+    ):
+        # ModelSlim exports a separate index for the quantized shards.
+        index_file = "quant_model_weights.safetensors.index.json"
+        index_file_name = os.path.join(hf_folder, index_file)
     if not os.path.isfile(index_file_name):
         # NOTE: this is a trick of handling mistral model
         # skip the unsupported consolidated.safetensors file

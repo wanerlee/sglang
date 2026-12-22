@@ -26,6 +26,7 @@ for _name in (
     "sgl_kernel_npu",
     "sgl_kernel_npu.operators",
     "sgl_kernel_npu.operators.attention",
+    "sgl_kernel_npu.operators.mem_cache",
 ):
     sys.modules.setdefault(_name, MagicMock(name=_name))
 import sglang.srt.utils as _utils
@@ -97,7 +98,16 @@ class _NpuPatchedTestCase(CustomTestCase):
 
 
 class TestResolveKvCapability(CustomTestCase):
-    def test_only_e4m3_on_arch35_is_packed(self):
+    def test_mxfp4_keeps_fp8_indexer(self):
+        cap = resolve_kv_capability(
+            kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="A5"
+        )
+        self.assertTrue(cap.main_kv_packed)
+        self.assertEqual(cap.main_kv_scale_dtype, torch.uint8)
+        self.assertEqual(cap.indexer_kv_dtype, torch.float8_e4m3fn)
+        self.assertEqual(cap.indexer_scale_dtype, torch.float32)
+
+    def test_unpacked_dtypes(self):
         """Other dtypes, one-byte e5m2 included, keep the unpacked layout."""
         for dtype in (torch.bfloat16, torch.float16, torch.float8_e5m2):
             for is_arch35 in (True, False):
@@ -146,6 +156,8 @@ class TestMlaKvCacheDim(CustomTestCase):
 
     def test_packed_row_width_follows_the_dtype(self):
         """The packed record is the one-byte quantized dtype's row width."""
+        with patch.object(kv_cache_configurator, "_is_npu", True):
+            self.assertEqual(self._dim(torch.uint8), 400)
         self.assertEqual(self._dim(FP8), PACKED_KV_CACHE_DIM)
         self.assertEqual(self._dim(INT8), PACKED_KV_CACHE_DIM)
         self.assertEqual(self._dim(torch.float8_e5m2), 576)
@@ -196,6 +208,38 @@ def _build_pool(
 
 
 class TestNpuMlaPoolLayout(CustomTestCase):
+    def test_mxfp4_paged_attention(self):
+        from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import (
+            sparse_attention,
+            unpack,
+        )
+
+        pool = _build_pool(torch.uint8, kv_cache_dim=400)
+        cache = pool.k_buffer[0]
+        self.assertEqual(cache.shape[-1], 400)
+        cache.zero_()
+        # Pages 0, 1, 2 hold 1, 2, 3 respectively. Low nibble comes first.
+        for page, byte in enumerate((0x22, 0x44, 0x55)):
+            cache[page, ..., :256] = byte
+        cache[..., 256:272] = 127
+        cache[3, 0, 0, 0] = 0xC2
+        cache[3, 0, 0, 256] = 128
+        latent, _ = unpack(cache[3, 0, 0], 512)
+        self.assertEqual(latent[:2].tolist(), [2, -4])
+
+        q = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
+        result = sparse_attention(
+            q,
+            q[..., :64],
+            cache,
+            torch.tensor([[0, 4], [0, 4], [0, -1], [-1, -1]]),
+            torch.tensor([[1, 0], [2, 0]]),
+            torch.tensor([2, 4]),
+            torch.tensor([5, 2]),
+            1.0,
+        )
+        self.assertEqual(result[:, 0, 0].tolist(), [2, 1.5, 3, 0])
+
     def assertLayerIdsAlign(self, pool, expected, expected_state):
         ptrs, _, item_lens = pool.get_contiguous_buf_infos()
         layer_ids = pool.get_kv_layer_ids()

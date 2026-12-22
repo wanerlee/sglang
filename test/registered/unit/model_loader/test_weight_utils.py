@@ -134,6 +134,22 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
             )
         self.assertIn("model-00002-of-00002.safetensors", str(cm.exception))
 
+    def test_modelslim_index_fallback(self):
+        shard = _touch(self.folder, "quant_model_weights-00001.safetensors")
+        extra = _touch(self.folder, "extra.safetensors")
+        index = os.path.join(self.folder, "quant_model_weights.safetensors.index.json")
+        with open(index, "w") as f:
+            json.dump({"weight_map": {"w": os.path.basename(shard)}}, f)
+
+        def filtered():
+            return filter_duplicate_safetensors_files(
+                [shard, extra], self.folder, INDEX_NAME
+            )
+
+        self.assertEqual(filtered(), [shard])
+        _write_index(self.folder, {"w": os.path.basename(extra)})
+        self.assertEqual(filtered(), [extra])
+
     def test_complete_checkpoint_filters_non_indexed(self):
         # All indexed shards present; a non-indexed duplicate is still filtered out.
         self._write_two_shard_index()
