@@ -2323,6 +2323,8 @@ class Envs:
     # NUMA and CPU affinity
     # ===================================================================
     SGLANG_SET_CPU_AFFINITY = EnvBool(False)
+    # One comma-separated CPU list per local NPU, separated by semicolons.
+    SGLANG_NPU_CPU_AFFINITY = EnvStr(None)
     SGLANG_DISABLE_THP = EnvBool(False)
     SGLANG_NUMA_BIND_V2 = EnvBool(True)
     SGLANG_AUTO_NUMA_BIND = EnvBool(True)

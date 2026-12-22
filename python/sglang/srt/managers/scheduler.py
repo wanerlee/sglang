@@ -8394,7 +8394,16 @@ def configure_scheduler_process(
     suppress_other_loggers()
 
     # Set cpu affinity to this gpu process
-    if envs.SGLANG_SET_CPU_AFFINITY.get():
+    npu_masks = envs.SGLANG_NPU_CPU_AFFINITY.get()
+    if npu_masks and _is_npu:
+        from sglang.srt.utils.numa_utils import _pin_process_threads
+
+        cpus = set(map(int, npu_masks.split(";")[gpu_id].split(",")))
+        if not cpus <= os.sched_getaffinity(0):
+            raise ValueError(f"NPU {gpu_id} CPU mask exceeds allowed CPUs")
+        _pin_process_threads(cpus)
+        logger.info("NPU %d CPU affinity: %s", gpu_id, sorted(os.sched_getaffinity(0)))
+    elif envs.SGLANG_SET_CPU_AFFINITY.get():
         set_gpu_proc_affinity(gpu_id)
     if envs.SGLANG_DISABLE_THP.get():
         disable_transparent_hugepages()
