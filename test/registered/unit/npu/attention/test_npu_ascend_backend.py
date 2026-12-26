@@ -45,6 +45,83 @@ with (
     )
 
 
+class TestC4SparseDecode(CustomTestCase):
+    def test_paged_lookup_with_padded_table_and_causal_limits(self):
+        from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import sparse_attention
+
+        # MXFP4 pairs 0.5, 1, 1.5, 2 with unit scale. Each page is distinct.
+        cache = torch.zeros(4, 128, 1, 400, dtype=torch.uint8)
+        cache[..., :256] = torch.arange(1, 5).view(4, 1, 1, 1) * 0x11
+        cache[..., 256:272] = 127
+        table = torch.tensor([[2, 0, -1], [1, 3, -1]], dtype=torch.int32)[:, :2]
+        # First row can only see token 127. Second request spans the 64-row cut.
+        idx = torch.tensor([[127, 128, -1]], dtype=torch.int32).repeat(66, 1)
+        result = sparse_attention(
+            torch.zeros(66, 1, 512, dtype=torch.bfloat16),
+            torch.zeros(66, 1, 64, dtype=torch.bfloat16),
+            cache,
+            idx,
+            table,
+            torch.tensor([2, 66]),
+            torch.tensor([129, 192]),
+            1.0,
+        )
+        expected = torch.full_like(result, 1.5)
+        expected[1] = 1.0
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+class TestC4SparsePrefill(CustomTestCase):
+    @patch(
+        "sglang.srt.hardware_backend.npu.attention.ascend_backend.is_dsa_enable_prefill_cp",
+        return_value=False,
+    )
+    def test_unpack_only_for_reused_prefill_rows(self, _cp):
+        from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import unpack
+
+        backend = object.__new__(AscendAttnBackend)
+        cache = torch.randint(256, (2, 128, 1, 400), dtype=torch.uint8)
+        cache[..., 256:272] = 127
+        cache[..., 272:] = 0
+        backend.qk_rope_head_dim = 64
+        backend.dsa_dcp_target = False
+        backend.token_to_kv_pool = MagicMock(dsa_kv_cache_store_fp8=True)
+        backend.token_to_kv_pool.get_kv_buffer.return_value = (cache, None)
+        backend.forward_metadata = SimpleNamespace(
+            actual_seq_lengths_q=torch.tensor([2]),
+            actual_seq_lengths_kv=torch.tensor([256]),
+            block_tables=torch.tensor([[1, 0]]),
+        )
+        backend._forward_unquantized_sparse = MagicMock()
+        backend._forward_fp8_sparse = MagicMock()
+        for mode, topk in [
+            (ForwardMode.EXTEND, 128),
+            (ForwardMode.EXTEND, 64),
+            (ForwardMode.DECODE, 128),
+        ]:
+            backend.forward_sparse(
+                torch.empty(2, 1, 512),
+                None,
+                None,
+                SimpleNamespace(layer_id=0, scaling=1.0),
+                SimpleNamespace(
+                    forward_mode=mode,
+                    npu_dsa_token_shard_plan=None,
+                    attn_dcp_metadata=None,
+                ),
+                save_kv_cache=False,
+                q_rope=torch.empty(2, 1, 64),
+                topk_indices=torch.zeros(2, topk, dtype=torch.int32),
+            )
+        backend._forward_unquantized_sparse.assert_called_once()
+        args = backend._forward_unquantized_sparse.call_args.kwargs
+        latent, rope = unpack(cache, 512)
+        torch.testing.assert_close(args["k_nope"], latent)
+        torch.testing.assert_close(args["k_pe"], rope)
+        self.assertTrue(args["k_pe"].is_contiguous())
+        self.assertEqual(backend._forward_fp8_sparse.call_count, 2)
+
+
 class TestSparseKVGraphCapacity(CustomTestCase):
     def test_graph_batch_is_checked_before_graph_state_allocation(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (

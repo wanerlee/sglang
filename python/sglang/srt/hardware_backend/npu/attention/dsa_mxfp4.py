@@ -47,6 +47,19 @@ def unpack(records, rank):
     end = rank // 2
     offset = end + rank // BLOCK
     data = records[..., :end]
+    if records.device.type == "npu":
+        import torch_npu
+
+        scales = records[..., end:offset].contiguous().view(-1, rank // (2 * BLOCK), 2)
+        latent = torch_npu.npu_anti_mx_quant(
+            data.contiguous().view(-1, end),
+            scales,
+            src_type=torch_npu.float4_e2m1fn_x2,
+            dst_type=torch.bfloat16,
+        )
+        return latent.view(*records.shape[:-1], rank), records[..., offset:].view(
+            torch.bfloat16
+        )
     scales = records[..., end:offset].to(torch.int16)
     # E8M0 shares BF16's exponent bias and has no mantissa.
     scales = (scales * 128).view(torch.bfloat16)
@@ -63,16 +76,22 @@ def sparse_attention(q, q_rope, cache, indices, table, q_ends, lengths, scaling)
     pos = torch.arange(tokens, device=q.device, dtype=torch.int32)
     ends = q_ends.to(q.device, torch.int32)
     batch = torch.searchsorted(ends, pos, right=True).clamp_max(ends.numel() - 1)
-    limit = lengths.to(q.device, torch.int32)[batch] - ends[batch] + pos + 1
+    prefix = lengths.to(q.device, torch.int32) - ends
+    limit = prefix.index_select(0, batch) + pos + 1
+    # Flatten the two-dimensional page lookup to avoid broadcast Index on AI CPU.
+    page_table = table.flatten()
+    offsets = batch.int() * table.shape[1]
     output = torch.empty_like(q)
     for start in range(0, tokens, 64):
         chunk = slice(start, start + 64)
         idx = indices[chunk].reshape(-1, indices.shape[-1])
         valid = (idx >= 0) & (idx < limit[chunk, None])
         idx = idx.masked_fill(~valid, 0)
-        blocks = table[batch[chunk, None], idx // page]
+        page_ids = offsets[chunk, None] + idx // page
+        blocks = page_table.index_select(0, page_ids.flatten()).view_as(idx)
         slots = (blocks * page + idx % page).masked_fill(~valid, 0)
-        kv, rope = unpack(rows[slots], rank)
+        records = rows.index_select(0, slots.flatten()).view(*slots.shape, -1)
+        kv, rope = unpack(records, rank)
         kv.masked_fill_(~valid[..., None], 0)
         scores = torch.bmm(q[chunk], kv.transpose(1, 2)).float()
         scores += torch.bmm(q_rope[chunk], rope.transpose(1, 2)).float()
