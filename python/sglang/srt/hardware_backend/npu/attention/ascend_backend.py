@@ -2242,7 +2242,46 @@ class AscendAttnBackend(AttentionBackend):
         # V2: Q is already sharded to local by the strategy; single sparse-attn
         # call against the full (gathered) KV, no prev/next balance split.
         topk_indices = _expand_dsa_sparse_indices(topk_indices)
-        if self.token_to_kv_pool.dsa_kv_cache_store_fp8:
+        return self._forward_paged_sparse(
+            q_nope,
+            k_nope,
+            q_pe,
+            k_pe,
+            topk_indices,
+            layer,
+            actual_seq_qlen,
+            actual_seq_lengths_kv,
+            is_prefill=True,
+        )
+
+    def _forward_paged_sparse(
+        self,
+        q_nope,
+        k_nope,
+        q_pe,
+        k_pe,
+        topk_indices,
+        layer,
+        actual_seq_qlen,
+        actual_seq_lengths_kv,
+        *,
+        is_prefill,
+    ):
+        packed = self.token_to_kv_pool.dsa_kv_cache_store_fp8
+        if (
+            packed
+            and is_prefill
+            and k_nope.dtype == torch.uint8
+            and topk_indices.numel() >= k_nope.shape[0] * k_nope.shape[1]
+        ):
+            # Count only this rank's lookups against the full paged KV pool.
+            # With enough reuse, unpack C4 once and use native sparse attention.
+            from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import unpack
+
+            k_nope, k_pe = unpack(k_nope, q_nope.shape[-1])
+            k_pe = k_pe.contiguous()
+            packed = False
+        if packed:
             return self._forward_fp8_sparse(
                 q_nope,
                 q_pe,
@@ -2640,43 +2679,17 @@ class AscendAttnBackend(AttentionBackend):
                     scaling=layer.scaling,
                     fp8_attention=self.dcp_fp8_sparse_attention,
                 )
-            # The pool decides the layout: k_nope is then the packed record.
-            packed = self.token_to_kv_pool.dsa_kv_cache_store_fp8
-            if (
-                packed
-                and is_prefill
-                and k_nope.dtype == torch.uint8
-                and topk_indices.numel() >= k_nope.shape[0] * k_nope.shape[1]
-            ):
-                # Many queries reuse the same C4 rows. Unpack this layer once
-                # and let paged sparse attention handle the top-k lookups.
-                from sglang.srt.hardware_backend.npu.attention.dsa_mxfp4 import unpack
-
-                k_nope, k_pe = unpack(k_nope, q_nope.shape[-1])
-                k_pe = k_pe.contiguous()
-                packed = False
-            if packed:
-                attn_out = self._forward_fp8_sparse(
-                    q_nope,
-                    q_pe,
-                    k_nope,
-                    topk_indices,
-                    layer,
-                    actual_seq_qlen,
-                    actual_seq_lengths_kv,
-                    block_table=self.forward_metadata.block_tables,
-                )
-            else:
-                attn_out = self._forward_unquantized_sparse(
-                    q_nope=q_nope,
-                    q_pe=q_pe,
-                    k_nope=k_nope,
-                    k_pe=k_pe,
-                    topk_indices=topk_indices,
-                    scaling=layer.scaling,
-                    actual_seq_qlen=actual_seq_qlen,
-                    actual_seq_lengths_kv=actual_seq_lengths_kv,
-                )
+            attn_out = self._forward_paged_sparse(
+                q_nope,
+                k_nope,
+                q_pe,
+                k_pe,
+                topk_indices,
+                layer,
+                actual_seq_qlen,
+                actual_seq_lengths_kv,
+                is_prefill=is_prefill,
+            )
 
         return attn_out
 

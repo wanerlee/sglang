@@ -144,6 +144,55 @@ class TestDoCpBalanceAttn(CustomTestCase):
         self.assertIs(result, out)
         kernel.assert_called_once()
 
+    def test_c4_prefill_uses_local_lookup_count_and_cp_metadata(self):
+        backend = self._backend(store_fp8=True)
+        backend.qk_rope_head_dim = 64
+        table = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
+        backend.forward_metadata.block_tables = table
+        cache = torch.zeros(2, 128, 1, 400, dtype=torch.uint8)
+        cache[..., :256] = 0x22  # Two MXFP4 ones per byte.
+        cache[..., 256:272] = 127
+        q = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
+        q_rope = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
+        q_ends = torch.tensor([1, 2], dtype=torch.int32)
+        kv_lens = torch.tensor([129, 241], dtype=torch.int32)
+
+        def run(topk):
+            return backend.do_cp_balance_attn(
+                q,
+                cache,
+                q_rope,
+                None,
+                torch.arange(topk, dtype=torch.int32).repeat(2, 1),
+                SimpleNamespace(scaling=0.1),
+                q_ends,
+                kv_lens,
+            )
+
+        with (
+            patch.object(backend, "_forward_fp8_sparse") as fallback,
+            patch.object(
+                ab.torch_npu, "npu_sparse_flash_attention", return_value=(q, None, None)
+            ) as kernel,
+        ):
+            # Only the rank-local queries count towards the 256 cached rows.
+            run(127)
+            kernel.assert_not_called()
+            self.assertIs(fallback.call_args.args[2], cache)
+            run(128)
+            fallback.assert_called_once()
+            kernel.assert_called_once()
+
+        args = kernel.call_args.kwargs
+        torch.testing.assert_close(
+            args["key"], torch.ones(2, 128, 1, 512, dtype=q.dtype)
+        )
+        self.assertTrue(args["key_rope"].is_contiguous())
+        self.assertIs(args["block_table"], table)
+        self.assertEqual(args["sparse_indices"].shape, (2, 1, 128))
+        torch.testing.assert_close(args["actual_seq_lengths_query"], q_ends)
+        torch.testing.assert_close(args["actual_seq_lengths_kv"], kv_lens)
+
     def test_fp8_delegates_to_fp8_sparse(self):
         backend = self._backend(store_fp8=True)
         out = torch.zeros(2, 1, 8)
