@@ -166,7 +166,7 @@ def _should_elide_dsa_index_k(
         ):
             return False
         if not (
-            kv_cache_dtype == torch.float8_e4m3fn
+            kv_cache_dtype in (torch.float8_e4m3fn, torch.uint8)
             and is_npu_arch35()
             and parallel.attn_dcp_size == 1
         ):
